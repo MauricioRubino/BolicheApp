@@ -1,5 +1,7 @@
 -- ============================================================
 -- ESQUEMA: App de saldo prepago para boliche
+-- Correr entero en el SQL editor de Supabase (una sola vez).
+-- Al final está el bloque de arranque: primer admin + bebidas.
 -- ============================================================
 
 -- ---------- PERFILES (extiende auth.users) ----------
@@ -23,6 +25,7 @@ create table turnos (
   fecha date not null default current_date,
   estado text not null default 'abierto' check (estado in ('abierto', 'cerrado')),
   abierto_en timestamptz not null default now(),
+  abierto_por uuid references perfiles(id),
   cerrado_en timestamptz,
   cerrado_por uuid references perfiles(id)
 );
@@ -64,8 +67,53 @@ create table transacciones (
   creado_en timestamptz not null default now()
 );
 
+create index idx_transacciones_turno on transacciones (turno_id, tipo);
+
+-- ============================================================
+-- ALTA DE USUARIOS
+-- Cada usuario que se registra en auth.users necesita su fila en
+-- perfiles (si no, la app lo deja colgado en el guard de rutas) y,
+-- si es cliente, su fila en clientes (si no, el QR falla por FK).
+-- ============================================================
+
+create or replace function manejar_usuario_nuevo()
+returns trigger as $funcion$
+begin
+  -- El rol se fuerza a 'cliente': si saliera de la metadata del signup,
+  -- cualquiera podría registrarse pidiendo rol='admin'.
+  -- El staff se promueve después con asignar_rol().
+  insert into public.perfiles (id, rol, nombre)
+    values (
+      new.id,
+      'cliente',
+      coalesce(nullif(new.raw_user_meta_data->>'nombre', ''), split_part(new.email, '@', 1))
+    );
+  insert into public.clientes (perfil_id) values (new.id);
+  return new;
+end;
+$funcion$ language plpgsql security definer set search_path = public, pg_temp;
+
+create trigger al_crear_usuario
+  after insert on auth.users
+  for each row execute function manejar_usuario_nuevo();
+
+-- ============================================================
+-- ROL DEL USUARIO ACTUAL
+-- Las policies NO pueden consultar perfiles directamente: la subconsulta
+-- vuelve a disparar la policy de perfiles y Postgres corta con
+-- "infinite recursion detected in policy for relation perfiles".
+-- Esta función es security definer, así que lee la tabla salteando RLS.
+-- ============================================================
+
+create or replace function mi_rol()
+returns text as $funcion$
+  select rol from public.perfiles where id = auth.uid();
+$funcion$ language sql stable security definer set search_path = public, pg_temp;
+
 -- ============================================================
 -- ROW LEVEL SECURITY
+-- Toda la escritura pasa por las funciones RPC de abajo: acá solo hay
+-- policies de lectura, a propósito.
 -- ============================================================
 alter table perfiles enable row level security;
 alter table clientes enable row level security;
@@ -75,42 +123,64 @@ alter table qr_tokens enable row level security;
 alter table transacciones enable row level security;
 
 -- Perfiles: cada uno ve el suyo; admin ve todos
-create policy "ver propio perfil" on perfiles for select using (auth.uid() = id);
-create policy "admin ve todos los perfiles" on perfiles for select using (
-  exists (select 1 from perfiles p where p.id = auth.uid() and p.rol = 'admin')
-);
+create policy "ver perfiles" on perfiles for select
+  using (id = auth.uid() or mi_rol() = 'admin');
 
--- Clientes: cada cliente ve su propio saldo. Staff NO accede directo (usa funciones RPC).
-create policy "cliente ve su saldo" on clientes for select using (auth.uid() = perfil_id);
+-- Clientes: cada cliente ve su saldo. Staff no accede directo (usa RPC).
+create policy "ver saldo" on clientes for select
+  using (perfil_id = auth.uid() or mi_rol() = 'admin');
 
--- Bebidas: cualquier usuario autenticado puede ver el menú
-create policy "menu visible" on bebidas for select using (auth.role() = 'authenticated');
+-- Bebidas: cualquier usuario autenticado ve el menú
+create policy "menu visible" on bebidas for select
+  using (auth.role() = 'authenticated');
 
--- Transacciones: cliente ve las propias
-create policy "cliente ve sus transacciones" on transacciones for select using (auth.uid() = cliente_id);
-create policy "staff ve transacciones" on transacciones for select using (
-  exists (select 1 from perfiles p where p.id = auth.uid() and p.rol in ('entrada','barman','admin'))
-);
+-- Transacciones: el cliente ve las propias, el staff ve todas
+create policy "ver transacciones" on transacciones for select
+  using (cliente_id = auth.uid() or mi_rol() in ('entrada', 'barman', 'admin'));
 
 -- Turnos: visibles para staff
-create policy "staff ve turnos" on turnos for select using (
-  exists (select 1 from perfiles p where p.id = auth.uid() and p.rol in ('entrada','barman','admin'))
-);
+create policy "ver turnos" on turnos for select
+  using (mi_rol() in ('entrada', 'barman', 'admin'));
 
 -- ============================================================
 -- FUNCIONES RPC (SECURITY DEFINER: hacen el chequeo de rol adentro)
 -- ============================================================
 
--- ---------- Cargar saldo (staff de entrada o admin) ----------
-create or replace function cargar_saldo(p_cliente_id uuid, p_monto numeric, p_metodo text)
-returns void as $$
+-- ---------- Abrir turno (admin) ----------
+-- Idempotente: si ya hay uno abierto devuelve ese, en vez de chocar
+-- contra el índice único.
+create or replace function abrir_turno()
+returns uuid as $funcion$
 declare
   v_turno_id uuid;
-  v_rol text;
 begin
-  select rol into v_rol from perfiles where id = auth.uid();
-  if v_rol not in ('entrada', 'admin') then
+  if mi_rol() <> 'admin' then
     raise exception 'No autorizado';
+  end if;
+
+  select id into v_turno_id from turnos where estado = 'abierto';
+  if v_turno_id is not null then
+    return v_turno_id;
+  end if;
+
+  insert into turnos (abierto_por) values (auth.uid())
+    returning id into v_turno_id;
+  return v_turno_id;
+end;
+$funcion$ language plpgsql security definer set search_path = public, pg_temp;
+
+-- ---------- Cargar saldo (staff de entrada o admin) ----------
+create or replace function cargar_saldo(p_cliente_id uuid, p_monto numeric, p_metodo text)
+returns void as $funcion$
+declare
+  v_turno_id uuid;
+begin
+  if mi_rol() not in ('entrada', 'admin') then
+    raise exception 'No autorizado';
+  end if;
+
+  if p_monto is null or p_monto <= 0 then
+    raise exception 'El monto tiene que ser mayor a cero';
   end if;
 
   select id into v_turno_id from turnos where estado = 'abierto';
@@ -120,38 +190,48 @@ begin
 
   update clientes set saldo_actual = saldo_actual + p_monto, actualizado_en = now()
     where perfil_id = p_cliente_id;
+  if not found then
+    raise exception 'El cliente no existe';
+  end if;
 
   insert into transacciones (cliente_id, turno_id, tipo, monto, metodo_pago, staff_id)
     values (p_cliente_id, v_turno_id, 'carga', p_monto, p_metodo, auth.uid());
 end;
-$$ language plpgsql security definer;
+$funcion$ language plpgsql security definer set search_path = public, pg_temp;
 
 -- ---------- Generar token QR (el propio cliente) ----------
 create or replace function generar_qr_token()
-returns uuid as $$
+returns uuid as $funcion$
 declare
   v_token_id uuid;
 begin
+  if mi_rol() <> 'cliente' then
+    raise exception 'Solo los clientes generan QR';
+  end if;
+
   insert into qr_tokens (cliente_id, expira_en)
     values (auth.uid(), now() + interval '60 seconds')
     returning id into v_token_id;
   return v_token_id;
 end;
-$$ language plpgsql security definer;
+$funcion$ language plpgsql security definer set search_path = public, pg_temp;
 
 -- ---------- Consumir bebida vía QR (barman) ----------
 create or replace function consumir_qr(p_token_id uuid, p_bebida_id uuid)
-returns void as $$
+returns void as $funcion$
 declare
-  v_rol text;
   v_cliente_id uuid;
   v_precio numeric;
   v_saldo numeric;
   v_turno_id uuid;
 begin
-  select rol into v_rol from perfiles where id = auth.uid();
-  if v_rol not in ('barman', 'admin') then
+  if mi_rol() not in ('barman', 'admin') then
     raise exception 'No autorizado';
+  end if;
+
+  select id into v_turno_id from turnos where estado = 'abierto';
+  if v_turno_id is null then
+    raise exception 'No hay turno abierto';
   end if;
 
   select cliente_id into v_cliente_id from qr_tokens
@@ -173,24 +253,19 @@ begin
     raise exception 'Saldo insuficiente';
   end if;
 
-  select id into v_turno_id from turnos where estado = 'abierto';
-
   update clientes set saldo_actual = saldo_actual - v_precio, actualizado_en = now()
     where perfil_id = v_cliente_id;
 
   insert into transacciones (cliente_id, turno_id, tipo, monto, bebida_id, staff_id)
     values (v_cliente_id, v_turno_id, 'consumo', v_precio, p_bebida_id, auth.uid());
 end;
-$$ language plpgsql security definer;
+$funcion$ language plpgsql security definer set search_path = public, pg_temp;
 
 -- ---------- Buscar cliente por email (staff de entrada) ----------
 create or replace function buscar_cliente_por_email(p_email text)
-returns table (perfil_id uuid, nombre text, saldo_actual numeric) as $$
-declare
-  v_rol text;
+returns table (perfil_id uuid, nombre text, saldo_actual numeric) as $funcion$
 begin
-  select rol into v_rol from perfiles where id = auth.uid();
-  if v_rol not in ('entrada', 'admin') then
+  if mi_rol() not in ('entrada', 'admin') then
     raise exception 'No autorizado';
   end if;
 
@@ -199,19 +274,17 @@ begin
     from perfiles p
     join clientes c on c.perfil_id = p.id
     join auth.users u on u.id = p.id
-    where u.email = p_email;
+    where lower(u.email) = lower(trim(p_email));
 end;
-$$ language plpgsql security definer;
+$funcion$ language plpgsql security definer set search_path = public, pg_temp;
 
 -- ---------- Cerrar turno (admin) ----------
 create or replace function cerrar_turno(p_turno_id uuid)
-returns void as $$
+returns void as $funcion$
 declare
-  v_rol text;
   v_cliente record;
 begin
-  select rol into v_rol from perfiles where id = auth.uid();
-  if v_rol <> 'admin' then
+  if mi_rol() <> 'admin' then
     raise exception 'No autorizado';
   end if;
 
@@ -225,4 +298,60 @@ begin
   update turnos set estado = 'cerrado', cerrado_en = now(), cerrado_por = auth.uid()
     where id = p_turno_id;
 end;
-$$ language plpgsql security definer;
+$funcion$ language plpgsql security definer set search_path = public, pg_temp;
+
+-- ---------- Asignar rol (admin) ----------
+-- Promover a alguien a staff, o bajarlo a cliente. Ajusta la fila de
+-- clientes para no dejar saldo huérfano.
+create or replace function asignar_rol(p_email text, p_rol text)
+returns void as $funcion$
+declare
+  v_perfil_id uuid;
+begin
+  if mi_rol() <> 'admin' then
+    raise exception 'No autorizado';
+  end if;
+
+  select u.id into v_perfil_id from auth.users u where lower(u.email) = lower(trim(p_email));
+  if v_perfil_id is null then
+    raise exception 'No hay ningún usuario con ese email';
+  end if;
+
+  update perfiles set rol = p_rol where id = v_perfil_id;
+
+  if p_rol = 'cliente' then
+    insert into clientes (perfil_id) values (v_perfil_id) on conflict do nothing;
+  else
+    delete from clientes where perfil_id = v_perfil_id and saldo_actual = 0;
+  end if;
+end;
+$funcion$ language plpgsql security definer set search_path = public, pg_temp;
+
+-- Nadie sin sesión llama a las RPC de staff
+revoke execute on function abrir_turno(), cerrar_turno(uuid), cargar_saldo(uuid, numeric, text),
+  consumir_qr(uuid, uuid), buscar_cliente_por_email(text), asignar_rol(text, text)
+  from anon;
+
+-- ============================================================
+-- ARRANQUE
+-- ============================================================
+
+-- Menú inicial (después se edita desde la tabla bebidas)
+insert into bebidas (nombre, precio, categoria) values
+  ('Gin tonic', 450, 'tragos'),
+  ('Cerveza',   280, 'cervezas'),
+  ('Vodka',     420, 'tragos'),
+  ('Agua',      150, 'sin alcohol');
+
+-- Primer admin: registrate desde la app (o creá el usuario en
+-- Authentication → Users) y después corré esto acá mismo, cambiando el
+-- email. Este update corre como postgres, no necesita que ya haya un admin.
+--
+--   update perfiles set rol = 'admin'
+--     where id = (select id from auth.users where email = 'tu@email.com');
+--   delete from clientes where perfil_id = (
+--     select id from auth.users where email = 'tu@email.com'
+--   );
+--
+-- Del segundo staff en adelante, ya desde la app:
+--   select asignar_rol('barman@boliche.com', 'barman');

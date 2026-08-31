@@ -7,11 +7,17 @@ export default function Dashboard() {
   const [clientesActivos, setClientesActivos] = useState(0)
   const [confirmandoCierre, setConfirmandoCierre] = useState(false)
   const [cerrando, setCerrando] = useState(false)
+  const [abriendo, setAbriendo] = useState(false)
+  const [error, setError] = useState('')
 
   async function cargarDatos() {
     const { data: t } = await supabase.from('turnos').select('*').eq('estado', 'abierto').maybeSingle()
     setTurno(t)
-    if (!t) return
+    if (!t) {
+      setVentasTotales(0)
+      setClientesActivos(0)
+      return
+    }
 
     const { data: consumos } = await supabase
       .from('transacciones')
@@ -31,20 +37,47 @@ export default function Dashboard() {
     return () => clearInterval(intervalo)
   }, [])
 
+  async function abrirTurno() {
+    setAbriendo(true)
+    setError('')
+    const { error: err } = await supabase.rpc('abrir_turno')
+    setAbriendo(false)
+    if (err) setError('No se pudo abrir el turno. ' + err.message)
+    else cargarDatos()
+  }
+
   async function cerrarTurno() {
     if (!turno) return
     setCerrando(true)
-    const { error } = await supabase.rpc('cerrar_turno', { p_turno_id: turno.id })
+    setError('')
+    const { error: err } = await supabase.rpc('cerrar_turno', { p_turno_id: turno.id })
     setCerrando(false)
     setConfirmandoCierre(false)
-    if (!error) cargarDatos()
+    if (err) setError('No se pudo cerrar el turno. ' + err.message)
+    else cargarDatos()
   }
 
   return (
     <div className="min-h-screen max-w-md mx-auto px-5 py-6">
       <h1 className="font-display text-xl mb-4">Turno de hoy</h1>
 
-      {!turno && <p className="text-text-dim text-sm mb-4">No hay ningún turno abierto.</p>}
+      {error && <p className="text-danger text-sm mb-4">{error}</p>}
+
+      {!turno && (
+        <div className="bg-surface border border-line rounded-2xl p-4">
+          <p className="text-text-dim text-sm mb-4">
+            No hay ningún turno abierto. Hasta que abras uno, entrada no puede cargar saldo
+            ni la barra puede cobrar.
+          </p>
+          <button
+            onClick={abrirTurno}
+            disabled={abriendo}
+            className="w-full bg-magenta text-white font-medium rounded-xl py-3 text-sm disabled:opacity-60"
+          >
+            {abriendo ? 'Abriendo…' : 'Abrir turno'}
+          </button>
+        </div>
+      )}
 
       {turno && (
         <>
