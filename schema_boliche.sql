@@ -107,7 +107,7 @@ create trigger al_crear_usuario
 
 create or replace function mi_rol()
 returns text as $funcion$
-  select rol from public.perfiles where id = auth.uid();
+  select coalesce((select rol from public.perfiles where id = auth.uid()), '');
 $funcion$ language sql stable security definer set search_path = public, pg_temp;
 
 -- ============================================================
@@ -154,7 +154,7 @@ returns uuid as $funcion$
 declare
   v_turno_id uuid;
 begin
-  if mi_rol() <> 'admin' then
+  if coalesce(mi_rol(), '') <> 'admin' then
     raise exception 'No autorizado';
   end if;
 
@@ -175,7 +175,7 @@ returns void as $funcion$
 declare
   v_turno_id uuid;
 begin
-  if mi_rol() not in ('entrada', 'admin') then
+  if coalesce(mi_rol(), '') not in ('entrada', 'admin') then
     raise exception 'No autorizado';
   end if;
 
@@ -205,7 +205,7 @@ returns uuid as $funcion$
 declare
   v_token_id uuid;
 begin
-  if mi_rol() <> 'cliente' then
+  if coalesce(mi_rol(), '') <> 'cliente' then
     raise exception 'Solo los clientes generan QR';
   end if;
 
@@ -225,7 +225,7 @@ declare
   v_saldo numeric;
   v_turno_id uuid;
 begin
-  if mi_rol() not in ('barman', 'admin') then
+  if coalesce(mi_rol(), '') not in ('barman', 'admin') then
     raise exception 'No autorizado';
   end if;
 
@@ -265,7 +265,7 @@ $funcion$ language plpgsql security definer set search_path = public, pg_temp;
 create or replace function buscar_cliente_por_email(p_email text)
 returns table (perfil_id uuid, nombre text, saldo_actual numeric) as $funcion$
 begin
-  if mi_rol() not in ('entrada', 'admin') then
+  if coalesce(mi_rol(), '') not in ('entrada', 'admin') then
     raise exception 'No autorizado';
   end if;
 
@@ -284,7 +284,7 @@ returns void as $funcion$
 declare
   v_cliente record;
 begin
-  if mi_rol() <> 'admin' then
+  if coalesce(mi_rol(), '') <> 'admin' then
     raise exception 'No autorizado';
   end if;
 
@@ -308,7 +308,7 @@ returns void as $funcion$
 declare
   v_perfil_id uuid;
 begin
-  if mi_rol() <> 'admin' then
+  if coalesce(mi_rol(), '') <> 'admin' then
     raise exception 'No autorizado';
   end if;
 
@@ -327,10 +327,25 @@ begin
 end;
 $funcion$ language plpgsql security definer set search_path = public, pg_temp;
 
--- Nadie sin sesión llama a las RPC de staff
-revoke execute on function abrir_turno(), cerrar_turno(uuid), cargar_saldo(uuid, numeric, text),
-  consumir_qr(uuid, uuid), buscar_cliente_por_email(text), asignar_rol(text, text)
-  from anon;
+-- Nadie sin sesión llama a las RPC.
+-- Hay que revocar a public Y a anon, porque son dos concesiones distintas:
+-- Postgres le da EXECUTE a PUBLIC por defecto en toda función nueva, y
+-- ademas Supabase tiene un alter default privileges que se lo da a anon de
+-- forma explicita. Sacarle solo una de las dos deja la funcion abierta.
+revoke execute on function
+  abrir_turno(), cerrar_turno(uuid), cargar_saldo(uuid, numeric, text),
+  generar_qr_token(), consumir_qr(uuid, uuid),
+  buscar_cliente_por_email(text), asignar_rol(text, text)
+  from public, anon;
+
+grant execute on function
+  abrir_turno(), cerrar_turno(uuid), cargar_saldo(uuid, numeric, text),
+  generar_qr_token(), consumir_qr(uuid, uuid),
+  buscar_cliente_por_email(text), asignar_rol(text, text)
+  to authenticated;
+
+-- mi_rol() queda ejecutable por todos a propósito: las policies de RLS la
+-- llaman como el usuario que consulta, y para anon devuelve '' (inofensivo).
 
 -- ============================================================
 -- ARRANQUE
