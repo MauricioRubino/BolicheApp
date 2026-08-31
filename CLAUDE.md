@@ -11,14 +11,19 @@ Acá va solo lo que no se deduce leyendo el código.
 
 ## Estado
 
-Fase 1 terminada y compilando, **pero el proyecto de Supabase todavía no
-existe**, así que nada se probó nunca contra una base real. El schema está
-razonado, no ejecutado. Lo primero que haya que hacer cuando exista la base es
-recorrer el circuito entero: registro → carga de saldo → QR → cobro en barra →
-cierre de turno.
+La base existe y el schema está corrido. Al 31/8/2026, verificado contra ella:
+registro (el trigger crea perfil y fila de `clientes`), promoción a admin a
+mano, abrir turno, generar QR, buscar cliente por email y cargar saldo.
 
-Verificado hasta hoy: `npm run build` limpio y la pantalla de login renderiza.
-Las otras cuatro pantallas están detrás del guard de rol y necesitan sesión.
+Falta probar la mitad de atrás del circuito: **cobro en barra y cierre de
+turno**. El cobro necesita dos dispositivos, porque la cámara del notebook no
+puede escanear un QR de su propia pantalla: el celular va de cliente por la red
+local y el notebook de barra por `localhost`, que es contexto seguro y tiene
+permiso de cámara. Al revés no funciona.
+
+Cuando se pruebe el cobro, mirar la consola: el arreglo del doble `stop()` del
+escáner se validó compilando, no escaneando. Lo que más importa es el **segundo
+ciclo**, cobrar dos veces seguidas sin recargar.
 
 ## Decisiones que no hay que deshacer sin pensarlo
 
@@ -29,6 +34,17 @@ Las otras cuatro pantallas están detrás del guard de rol y necesitan sesión.
   perfil y colgados en el guard de rutas.
 - **Toda la escritura pasa por funciones RPC**, que chequean el rol adentro.
   En las tablas solo hay policies de lectura, a propósito.
+- **Los guards de rol comparan en positivo o con `coalesce`, nunca en negado
+  y pelado.** `mi_rol()` puede no encontrar fila, y en SQL `NULL <> 'admin'`
+  da `NULL`, no `true`: un `if mi_rol() <> 'admin' then raise` **no entra** y
+  la función autoriza a cualquiera. Por eso `mi_rol()` devuelve `''` en vez de
+  `NULL` y además cada guard usa `coalesce`. Las policies de RLS se salvaban
+  solas por comparar en positivo.
+- **Revocar `execute` a `public` Y a `anon`, las dos.** Son concesiones
+  distintas: Postgres le da `execute` a `PUBLIC` por defecto en toda función
+  nueva, y encima Supabase tiene un `alter default privileges` que se lo da a
+  `anon` explícito. Sacar una sola deja la función abierta a cualquiera con la
+  clave publicable, que va en el bundle de JS.
 - **El trigger de alta fuerza rol `cliente`.** Si el rol saliera de la metadata
   del signup, cualquiera podría registrarse pidiendo `admin`. El staff se
   promueve después con `asignar_rol()`.

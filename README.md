@@ -9,10 +9,18 @@ a las funciones RPC del schema (`schema_boliche.sql`).
 2. Corré `schema_boliche.sql` entero en el SQL editor. Deja creadas las
    tablas, las policies, las RPC, el trigger de alta de usuarios y el
    menú inicial de bebidas.
-3. `cp .env.example .env` y completá `VITE_SUPABASE_URL` /
-   `VITE_SUPABASE_ANON_KEY` (Project Settings → API).
-4. `npm install`
-5. `npm run dev`
+3. Apagá **Confirm email** en Authentication → Sign In / Providers → Email.
+   Si queda prendido, el registro no deja sesión abierta hasta que el mail
+   se confirme y no se puede probar nada. Para produccion se vuelve a
+   prender.
+4. `cp .env.example .env` y completá `VITE_SUPABASE_URL` /
+   `VITE_SUPABASE_ANON_KEY` (Project Settings → API Keys). Va la
+   **publishable key** (`sb_publishable_…`), que es la que reemplaza a la
+   vieja `anon`; nunca la `sb_secret_…`. La Project URL no está en esa
+   pantalla: es `https://<ref-del-proyecto>.supabase.co`, y el ref sale de
+   la URL del dashboard.
+5. `npm install`
+6. `npm run dev`
 
 ### Crear el primer admin
 
@@ -56,9 +64,6 @@ cierra ahí mismo al final de la noche.
 - Ranking de bebidas más vendidas en /admin (está en el mockup, no en la app).
 - Filtrar los consumos del cliente por el turno actual (hoy muestra los
   últimos 10 de siempre).
-- El escáner de /barra se detiene dos veces al leer un QR (en el callback
-  y en el cleanup del efecto): tira un error de html5-qrcode y a veces
-  deja la cámara tomada.
 - Limpieza periódica de `qr_tokens` vencidos.
 - Historial de turnos cerrados en /admin.
 - Tests (Vitest/Playwright) y CI.
